@@ -1,0 +1,46 @@
+
+html[dark_mode='true'] .footer-path {
+  fill: var(--body-color);
+}
+
+#footer {
+  position: relative;
+  text-align: center;
+  height: var(--footer-height);
+  padding: 0 8px;
+
+  border-top: 1px solid var(--box-shadow-color);
+  background-color: var(--body-background-color);
+
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#footer svg {
+  width: 20px;
+  cursor: pointer;
+}
+
+#footer a {
+  flex: 1;
+  padding: 4px 8px;
+  border-radius: var(--border-radius);
+  font-size: 0.85rem;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+
+#footer a:hover {
+  cursor: pointer;
+  background-color: var(--box-shadow-color);
+}
+
+#wait_status {
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+#wait_status[locked] {
+  color: var(--red-color);
+}

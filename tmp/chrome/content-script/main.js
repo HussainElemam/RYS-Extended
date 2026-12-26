@@ -1,0 +1,805 @@
+
+// Some global constants.
+const HTML = document.documentElement;
+
+// Redirect setting constants.
+const REDIRECT_URLS = {
+  "redirect_off":        false,
+  "redirect_to_subs":    'https://www.youtube.com/feed/subscriptions',
+  "redirect_to_wl":      'https://www.youtube.com/playlist/?list=WL',
+  "redirect_to_library": 'https://www.youtube.com/feed/you',
+};
+
+
+// Dynamic settings variables
+const cache = {};
+const closedRevealBoxes = new Set();
+const REVEAL_BOX_CONFIGS = [
+  {
+    containerSelector: 'ytd-page-manager',
+    boxId: 'rys_homepage_reveal_box',
+    showAction: () => HTML.setAttribute('remove_homepage', false),
+    revealSetting: 'add_reveal_homepage',
+  },
+  {
+    containerSelector: '#secondary-inner',
+    boxId: 'rys_sidebar_reveal_box',
+    showAction: () => HTML.setAttribute('remove_sidebar', false),
+    revealSetting: 'add_reveal_sidebar',
+  },
+  {
+    containerSelector: '#movie_player',
+    boxId: 'rys_end_of_video_reveal_box',
+    showAction: () => HTML.setAttribute('remove_end_of_video', false),
+    revealSetting: 'add_reveal_end_of_video',
+  },
+];
+
+// Keyword blocking: the elements that stand for one video, on each surface.
+// An item nested in another item is skipped; the outer one hides it, so a
+// grid doesn't keep an empty slot.
+const KEYWORD_ITEM_SELECTOR = [
+  'ytd-rich-item-renderer',                // homepage, subscriptions, channel grids
+  'yt-lockup-view-model',                  // watch page sidebar
+  'ytm-shorts-lockup-view-model',          // Shorts shelves and grids
+  'ytd-video-renderer',                    // search results
+  'ytd-watch-card-compact-video-renderer', // search result side card
+  'ytd-compact-video-renderer',            // older sidebar layout
+  'ytd-grid-video-renderer',               // older grid layout
+  'ytd-channel-video-player-renderer',     // channel home featured video
+  '.ytp-videowall-still',                  // end-of-video suggestions (older)
+  '.ytp-modern-videowall-still',           // end-of-video suggestions
+  '.ytp-ce-video', '.ytp-ce-playlist',     // end screen cards
+  'ytm-rich-item-renderer',                // mobile grids
+  'ytm-video-with-context-renderer',       // mobile feeds, search, watch page
+  'ytm-compact-video-renderer',            // mobile channel videos
+].join(', ');
+const KEYWORD_TITLE_SELECTOR = [
+  '.ytLockupMetadataViewModelTitle',
+  '.shortsLockupViewModelHostMetadataTitle',
+  '#video-title',
+  '#metadata-container #title',
+  'yt-formatted-string.title',
+  '.ytp-videowall-still-info-title',
+  '.ytp-modern-videowall-still-info-title',
+  '.ytp-ce-video-title', '.ytp-ce-playlist-title',
+  '.media-item-headline',
+  '.YtmCompactMediaItemHeadline',
+].join(', ');
+const keywordChecked = new WeakMap(); // item -> { title, source } as last checked
+let keywordMatchers = [];
+let keywordSource;
+let url = location.href;
+let theaterClicked = false, adActive = false, adHandled = false, mutedBeforeAd = false, rateBeforeAd = 1;
+let adRateGuardUntil = 0;
+let onResultsPage = resultsPageRegex.test(url);
+let onHomepage = homepageRegex.test(url);
+let onShorts = shortsRegex.test(url);
+let onVideo = videoPageRegex.test(url);
+let onChannel = channelRegex.test(url);
+let onSubs = subsRegex.test(url);
+let settingsInit = false
+
+let dynamicIters = 0;
+let frameRequested = false;
+let isRunning = false;
+let lastScheduleCheck;
+const scheduleInterval = 2_000; // 2 seconds
+let lastRedirect;
+const redirectInterval = 1_000; // 1 second
+
+
+// Respond to changes in settings
+function logStorageChange(changes, area) {
+  if (area !== 'local') return;
+
+  Object.entries(changes).forEach(([id, { oldValue, newValue }]) => {
+    if (oldValue === newValue) return;
+
+    HTML.setAttribute(id, newValue);
+    cache[id] = newValue;
+
+    if (id.includes('schedule')) {
+      lastScheduleCheck = null;
+    }
+  });
+}
+browser.storage.onChanged.addListener(logStorageChange);
+
+// Get settings
+browser.storage.local.get(settings => {
+  if (!settings) return;
+
+  const revealUpdates = migrateRevealSettings(settings);
+  if (Object.keys(revealUpdates).length) {
+    browser.storage.local.set(revealUpdates);
+  }
+
+  Object.entries({ ...DEFAULT_SETTINGS, ...settings}).forEach(([ id, value ]) => {
+    HTML.setAttribute(id, value);
+    cache[id] = value;
+  });
+
+  const init = {};
+  Object.entries(DEFAULT_SETTINGS).forEach(([ id, value]) => {
+    if (!(id in settings)) init[id] = value;
+  });
+  browser.storage.local.set(init);
+
+  runDynamicSettings();
+});
+
+
+document.addEventListener("DOMContentLoaded", e => handleNewPage());
+
+
+// Dynamic settings (i.e. js instead of css)
+function runDynamicSettings() {
+  if (isRunning) return;
+  isRunning = true;
+  dynamicIters += 1;
+  const on = cache['global_enable'] === true;
+
+  // Scheduling, timedChanges
+  timeBlock: try {
+
+    // Timed changes
+    const { nextTimedChange, nextTimedValue } = cache;
+    if (nextTimedChange) {
+      if (Date.now() > Number(nextTimedChange)) {
+        updateSetting('nextTimedChange', false);
+        updateSetting('global_enable', nextTimedValue);
+      }
+      break timeBlock;
+    }
+
+    // Scheduling
+    const scheduleEnabled = cache['schedule'];
+    const scheduleCheckTimeElapsed = Date.now() - lastScheduleCheck > scheduleInterval;
+    if (scheduleEnabled && (!lastScheduleCheck || scheduleCheckTimeElapsed)) {
+      lastScheduleCheck = Date.now();
+      const scheduleIsActive = checkSchedule(cache['scheduleTimes'], cache['scheduleDays']);
+      const scheduleChange = (scheduleIsActive && !on) || (!scheduleIsActive && on);
+      if (scheduleChange) {
+        updateSetting('global_enable', !on);
+      }
+    }
+  } catch (error) {
+    console.log(error);
+  }
+
+  if (!on) {
+    restoreAdPlayback();
+    frameRequested = false;
+    isRunning = false;
+    requestRunDynamicSettings();
+    return;
+  }
+
+  // Check if the URL has changed (YouTube is a Single-Page Application)
+  if (url !== location.href) {
+    handleNewPage();
+  }
+
+  // Double check for redirects. Also reset dynamicIters so the
+  // reveal box creation code keeps running on the homepage.
+  if (onHomepage && !cache['redirect_off']) {
+    dynamicIters = 0;
+    checkRedirects();
+  }
+
+  // Dynamic settings
+  try {
+
+    // Pause autoplaying channel trailers
+    if (cache['disable_channel_autoplay'] && dynamicIters <= 10) {
+      qs('ytd-channel-video-player-renderer video')?.pause();
+    }
+
+    // Hide all shorts
+    if (cache['remove_all_shorts']) {
+      const shortsBadgeSelector = 'ytd-thumbnail-overlay-time-status-renderer[overlay-style="SHORTS"]';
+      const shortBadges = qsa(shortsBadgeSelector);
+      shortBadges?.forEach(badge => {
+        const sidebarVid = badge.closest('ytd-compact-video-renderer');
+        sidebarVid?.setAttribute('is_short', '');
+        const gridVideo = badge.closest('ytd-grid-video-renderer');
+        gridVideo?.setAttribute('is_short', '');
+        const updatedGridVideo = badge.closest('ytd-rich-item-renderer');
+        updatedGridVideo?.setAttribute('is_short', '');
+      });
+
+      const shortsShelfSelector = '*[is-shorts]';
+      const shortsShelves = qsa(shortsShelfSelector);
+      shortsShelves?.forEach(shelf => {
+        const shelfContainer = shelf.closest('ytd-rich-section-renderer');
+        shelfContainer?.setAttribute('is_short', '');
+      });
+    }
+
+    // Hide videos with a blocked keyword in the title
+    if (cache['remove_keyword_videos']) {
+      hideKeywordBlockedVideos();
+    }
+
+    // Hide playables
+    if (cache['remove_playables']) {
+      const playableCards = qsa('ytd-mini-game-card-view-model');
+      playableCards?.forEach(card => {
+        const shelfContainer = card.closest('ytd-rich-section-renderer');
+        shelfContainer?.setAttribute('is_playable', '');
+      });
+    }
+
+    // Hide all but the first row of homepage suggestions
+    if (onHomepage) {
+      const grid = qs('ytd-browse[page-subtype="home"] ytd-rich-grid-renderer');
+      if (grid) {
+        const items = qsa(':scope > #contents > ytd-rich-item-renderer', grid);
+        if (cache['remove_all_but_one']) {
+          const perRow = parseInt(getComputedStyle(grid).getPropertyValue('--ytd-rich-grid-items-per-row')) || 4;
+          items.forEach((item, i) => {
+            if (i >= perRow) item.setAttribute('rys-hidden-row', '');
+            else item.removeAttribute('rys-hidden-row');
+          });
+        } else {
+          items.forEach(item => item.removeAttribute('rys-hidden-row'));
+        }
+      }
+    }
+
+    // Channel page option
+    if (onChannel) {
+      if (cache['remove_channel_for_you']) {
+        const forYouSection = qsa('ytd-item-section-renderer[page-subtype=channels]').find(node => {
+          const title = qs('span#title', node);
+          return title?.innerText.toLowerCase() === 'for you';
+        });
+        forYouSection?.setAttribute('is-channel-for-you-section', '');
+      }
+    }
+
+    // Subscriptions page options (only if any sub-page settings are enabled)
+    const subsSettingsEnabled = cache['remove_sub_shorts'] || cache['remove_sub_live'] ||
+                                cache['remove_sub_upcoming'] || cache['remove_sub_premiere'] || cache['remove_sub_vods'] ||
+                                cache['remove_sub_most_relevant'];
+    if (onSubs && subsSettingsEnabled) {
+      const badgeSelector = 'ytd-badge-supported-renderer';
+      const upcomingBadgeSelector = 'ytd-thumbnail-overlay-time-status-renderer[overlay-style="UPCOMING"]';
+      const shortsBadgeSelector = 'ytd-thumbnail-overlay-time-status-renderer[overlay-style="SHORTS"]';
+      const addBadgeTextToVideo = badge => {
+        const badgeText = badge.innerText.trim().split(' ')[0].trim().toLowerCase();
+        if (badgeText) {
+          const gridVideo = badge.closest('ytd-grid-video-renderer');
+          const updatedGridVideo = badge.closest('ytd-rich-item-renderer');
+          gridVideo?.setAttribute('badge-text', badgeText);
+          updatedGridVideo?.setAttribute('badge-text', badgeText);
+        }
+      };
+
+      // Live / Premiere
+      const badges = qsa(badgeSelector);
+      badges.forEach(addBadgeTextToVideo);
+
+      // Upcoming
+      const upcomingBadges = qsa(upcomingBadgeSelector);
+      upcomingBadges.forEach(addBadgeTextToVideo);
+
+      // Shorts
+      const shortBadges = qsa(shortsBadgeSelector);
+      shortBadges.forEach(badge => {
+        const video = badge.closest('ytd-grid-video-renderer');
+        const updatedGridVideo = badge.closest('ytd-rich-item-renderer');
+        video?.setAttribute('is_sub_short', '');
+        updatedGridVideo?.setAttribute('is_sub_short', '');
+      });
+
+      // VODs
+      const vodSelector = '#metadata-line span';
+      const vodSpans = qsa(vodSelector).filter(span => span.innerText.includes('Streamed'));
+      vodSpans.forEach(span => {
+        const video = span.closest('ytd-grid-video-renderer');
+        const updatedGridVideo = span.closest('ytd-rich-item-renderer');
+        video?.setAttribute('is_vod', '');
+        updatedGridVideo?.setAttribute('is_vod', '');
+      });
+
+      // New layout: videos are yt-lockup-view-model inside ytd-rich-item-renderer.
+      // Thumbnail badges (LIVE, UPCOMING, PREMIERE, or a duration) are tagged
+      // like the old ones; the avatar's live ring is a separate element.
+      qsa('ytd-rich-item-renderer yt-thumbnail-badge-view-model .ytBadgeShapeText')
+        .forEach(addBadgeTextToVideo);
+      qsa('ytd-rich-item-renderer ytm-shorts-lockup-view-model').forEach(short => {
+        short.closest('ytd-rich-item-renderer')?.setAttribute('is_sub_short', '');
+        short.closest('ytd-rich-section-renderer')?.setAttribute('is_sub_short', '');
+      });
+      qsa('ytd-rich-item-renderer yt-content-metadata-view-model span')
+        .filter(span => span.innerText.includes('Streamed'))
+        .forEach(span => span.closest('ytd-rich-item-renderer')?.setAttribute('is_vod', ''));
+
+      // "Most relevant" shelf
+      if (cache['remove_sub_most_relevant']) {
+        qsa('ytd-rich-section-renderer').forEach(section => {
+          const title = qs('span#title, #title, h2', section);
+          if (title?.innerText.trim().toLowerCase() === 'most relevant') {
+            section.setAttribute('is_most_relevant', '');
+          }
+        });
+      }
+
+      // Reduce empty space.
+      const subsRows = qsa('ytd-rich-grid-row');
+      subsRows.forEach(row => {
+        const contents = qs('#contents', row);
+        if (!contents) return;
+        const items = qsa('ytd-rich-item-renderer', contents);
+        if (!items) return;
+        const activeItems = items.filter(item => item.offsetParent);
+        activeItems.forEach(item => item.style.setProperty('--ytd-rich-grid-items-per-row', activeItems.length));
+        row.setAttribute('empty', activeItems.length === 0);
+      });
+    }
+
+    // Hide shorts on the results page
+    if (onResultsPage) {
+      const shortResults = qsa('a[href^="/shorts/"]:not([marked_as_short])');
+      shortResults.forEach(sr => {
+        sr.setAttribute('marked_as_short', true);
+        const result = sr.closest('ytd-video-renderer');
+        result?.setAttribute('is_short', true);
+
+        // Mobile
+        const mobileResult = sr.closest('ytm-video-with-context-renderer');
+        mobileResult?.setAttribute('is_short', true);
+      });
+    }
+
+    // Click on "dismiss" buttons (only check occasionally, not every iteration)
+    if (dynamicIters % 5 === 0) {
+      const dismissButtons = qsa('#dismiss-button');
+      dismissButtons.forEach(dismissButton => {
+        if (dismissButton && dismissButton.offsetParent) {
+          dismissButton.click();
+        }
+      });
+    }
+
+    // Disable autoplay
+    if (cache['disable_autoplay'] === true) {
+      const autoplayButton = qsa('.ytp-autonav-toggle-button[aria-checked=true]');
+      autoplayButton?.forEach(e => {
+        if (e && e.offsetParent) {
+          e.click();
+        }
+      });
+
+      // mobile
+      const mAutoplayButton = qsa('.ytm-autonav-toggle-button-container[aria-pressed=true]');
+      mAutoplayButton?.forEach(e => {
+        if (e && e.offsetParent) {
+          e.click();
+        }
+      });
+    }
+
+    // Disable ambient mode and annotations
+    if (onVideo) {
+
+      // Check if the video player is visible
+      const video = qs('ytd-player');
+      if (video && video.offsetParent && !settingsInit) {
+
+        // Initialize the settings menu -- creates toggles for ambient mode and annotations.
+        const checkMenuItems = qsa('.ytp-settings-menu .ytp-panel .ytp-panel-menu > div');
+        if (checkMenuItems?.length === 0) {
+          const settingsButton = qsa('#ytd-player button.ytp-settings-button');
+          settingsButton.forEach(b => {
+            if (b && b.offsetParent) {
+              b.click();
+              b.click();
+              settingsInit = true;
+            }
+          });
+        }
+      }
+
+      const menuItems = qsa('.ytp-settings-menu .ytp-panel .ytp-panel-menu > div');
+      const checkBoxes = menuItems.filter(n => n.getAttribute('aria-checked'));
+      // Find each toggle by its label. The menu doesn't always have all of
+      // "Stable volume", "Ambient mode", and "Annotations", so position alone
+      // can pick the wrong one. For non-English menus, fall back to position
+      // only when all three are present.
+      const toggleFor = (label, position) =>
+        checkBoxes.find(n => qs('.ytp-menuitem-label', n)?.innerText.trim() === label) ||
+        (checkBoxes.length === 3 ? checkBoxes[position] : undefined);
+      const ambientToggle = toggleFor('Ambient mode', 1);
+      const annotationsToggle = toggleFor('Annotations', 2);
+
+      // Disable ambient mode
+      if (cache['disable_ambient_mode'] === true) {
+        if (ambientToggle?.getAttribute('aria-checked') === 'true') {
+          qs('.ytp-menuitem-toggle-checkbox', ambientToggle)?.click();
+        }
+      }
+
+      // Disable annotations
+      if (cache['disable_annotations'] === true) {
+        if (annotationsToggle?.getAttribute('aria-checked') === 'true') {
+          qs('.ytp-menuitem-toggle-checkbox', annotationsToggle)?.click();
+        }
+      }
+    }
+
+    // Enable theater mode
+    if (cache['enable_theater']) {
+      const flexy = document.querySelector("ytd-watch-flexy");
+      const btn = document.querySelector(".ytp-size-button");
+      if (flexy && btn && !flexy.hasAttribute("theater")) {
+        btn.click();
+      }
+    }
+
+    // Skip through ads
+    if (cache['auto_skip_ads'] === true) {
+      skipAds();
+    } else {
+      restoreAdPlayback();
+    }
+
+    // Hide all but the timestamped comments
+    if (cache['remove_non_timestamp_comments']) {
+      const timestamps = qsa('yt-formatted-string:not(.published-time-text).ytd-comment-renderer > a.yt-simple-endpoint[href^="/watch"]');
+      timestamps.forEach(timestamp => {
+        const comment = timestamp.closest('ytd-comment-thread-renderer');
+        comment?.setAttribute('timestamp_comment', '');
+      });
+    }
+
+    // Show description
+    if (cache['expand_description'] || cache['remove_comments']) {
+      const expandButton = qsa('#description #expand.button');
+      expandButton.forEach(b => {
+        if (b && b.offsetParent) {
+          b.click();
+        }
+      });
+    }
+
+    // Hide playlist suggestions
+    if (cache['remove_playlist_suggestions']) {
+      const identifier = qs('ytd-item-section-header-renderer[title-style="ITEM_SECTION_HEADER_TITLE_STYLE_PLAYLIST_RECOMMENDATIONS"]');
+      if (identifier) {
+        const section = identifier.closest('ytd-item-section-renderer');
+        section?.setAttribute('is-playlist-suggestions', '');
+      }
+    }
+
+    // Hide notification number in title
+    if (cache['remove_notif_bell']) {
+      // Only write when the count is present: every write to the title is a
+      // DOM mutation, which other extensions can mistake for a navigation.
+      const title = document.title.replace(/^\(\d+\)/g, '');
+      if (title !== document.title) document.title = title;
+    }
+
+    // Grayscale color exceptions — pages belonging to an exempt channel
+    // render in color. Channel pages match by URL; watch pages match by the
+    // owner link once YouTube renders it (the loop re-checks each pass, so
+    // SPA navigations self-correct).
+    if (cache['grayscale_mode'] === true) {
+      const handles = parseGrayscaleExemptChannels(cache['grayscale_exempt_channels']);
+      let exempt = false;
+      if (handles.length) {
+        if (onChannel) {
+          exempt = isGrayscaleExemptPath(location.pathname, handles);
+        } else if (onVideo) {
+          const owner = qs('ytd-video-owner-renderer ytd-channel-name a[href^="/@"]');
+          exempt = isGrayscaleExemptPath(owner?.getAttribute('href'), handles);
+        }
+      }
+      HTML.setAttribute('grayscale_exempt', exempt);
+    }
+
+    // Show video length when thumbnails are hidden
+    if (cache['search_engine_mode'] || cache['remove_video_thumbnails']) {
+      const thumbnails = qsa('ytd-thumbnail');
+      thumbnails.forEach(thumbnail => {
+        const videoRow = thumbnail.closest('ytd-video-renderer');
+        if (!videoRow) return;
+        const exists = qs('.inline-metadata-item[metadata-time]', videoRow);
+        if (exists) return;
+
+        const timeNode = qs('ytd-thumbnail-overlay-time-status-renderer #text', thumbnail);
+        const time = timeNode?.innerText?.trim();
+        if (!time) return;
+
+        const metadata = qs('#metadata-line', videoRow);
+        if (!metadata) return;
+        const lastMetadataLine = qs('.inline-metadata-item:last-of-type', metadata);
+        if (!lastMetadataLine) return;
+
+        // length metadata goes between views and age.
+        const metadataLine = lastMetadataLine.cloneNode(true);
+        metadataLine.setAttribute('metadata-time', '');
+        metadataLine.innerText = time;
+        metadata.insertBefore(metadataLine, lastMetadataLine);
+      });
+    }
+
+    // Hide all but the related tag in the sidebar
+    if (onVideo && cache['remove_extra_sidebar_tags']) {
+      // Keep "All" and "Related"; match by visible text, since the chips no
+      // longer contain a titled yt-formatted-string.
+      const keep = ['All', 'Related'];
+      qsa('yt-chip-cloud-chip-renderer').forEach(chip => {
+        chip.toggleAttribute('hide-chip', !keep.includes(chip.innerText.trim()));
+      });
+    }
+
+    // Reveal suggestions boxes (only check on early iterations)
+    if (dynamicIters <= 30) REVEAL_BOX_CONFIGS.forEach(({ containerSelector, boxId, showAction, revealSetting }) => {
+
+      if (closedRevealBoxes.has(boxId)) return;
+      if (qs(`#${boxId}`)) return;
+
+      const container = qs(containerSelector);
+      if (!container) return;
+
+      const box = document.createElement('div');
+      box.id = boxId;
+      box.className = 'rys_reveal_box';
+      box.innerHTML = `
+        <div class="rys_reveal_actions">
+          <a class="rys_reveal_dismiss">Don't show again</a>
+          <button class="rys_reveal_close" aria-label="Close">&times;</button>
+        </div>
+        <a class="rys_reveal_show">Reveal suggestions</a>
+      `;
+
+      box.querySelector('.rys_reveal_show')?.addEventListener('click', showAction);
+      box.querySelector('.rys_reveal_dismiss')?.addEventListener('click', () => {
+        if (revealSetting) {
+          updateSetting(revealSetting, false);
+        }
+      });
+      box.querySelector('.rys_reveal_close')?.addEventListener('click', () => {
+        closedRevealBoxes.add(boxId);
+        box.remove();
+      });
+
+      container.appendChild(box);
+    });
+
+    // Expand the "You" section in the left sidebar
+    if (cache['only_show_playlists']) {
+      const showMoreButton = qs('#section-items > ytd-guide-collapsible-entry-renderer yt-interaction');
+      if (showMoreButton && showMoreButton.offsetParent) {
+        showMoreButton.click();
+      }
+    }
+
+    // Video Player: hide the 'clip' button.
+    //   The path[d=...] selector selects scissor SVGs.
+    if (cache['remove_clip_button']) {
+      qsa('path[d^="M8 7c0 .55-.45 1-1 1s-1-.45-1-1"]').
+        map(path => path.closest('#menu button')).
+        forEach(b => b?.setAttribute('scissor_button', ''));
+    }
+
+  } catch (error) {
+    console.log(error);
+  }
+
+  frameRequested = false;
+  isRunning = false;
+  requestRunDynamicSettings();
+}
+
+
+// Tag each video whose title has a blocked keyword; the CSS hides the tag.
+// YouTube reuses these elements for new videos, so an item is re-checked
+// whenever its title or the keyword list differs from the last check.
+function hideKeywordBlockedVideos() {
+  const source = cache['blocked_keywords'];
+  if (source !== keywordSource) {
+    keywordSource = source;
+    keywordMatchers = compileBlockedKeywords(source);
+  }
+
+  qsa(KEYWORD_ITEM_SELECTOR).forEach(item => {
+    if (item.parentElement?.closest(KEYWORD_ITEM_SELECTOR)) return;
+
+    const title = qs(KEYWORD_TITLE_SELECTOR, item)?.textContent ?? '';
+    const last = keywordChecked.get(item);
+    if (last && last.title === title && last.source === source) return;
+
+    keywordChecked.set(item, { title, source });
+    item.toggleAttribute('rys_keyword_blocked', titleHasBlockedKeyword(title, keywordMatchers));
+  });
+}
+
+
+// `#movie_player.ad-showing` is the player's own state flag. The ytp-ad-*
+// classes are older signals, kept as a fallback.
+function adShowing() {
+  if (qs('#movie_player.ad-showing')) return true;
+  return ['.ytp-ad-player-overlay-instream-info', '.ytp-ad-button-icon']
+    .flatMap(selector => qsa(selector))
+    .some(elt => window.getComputedStyle(elt).display !== 'none');
+}
+
+const AD_PLAYBACK_RATE = 10;
+// How long after an ad a lingering 10x is still treated as ours.
+const AD_RATE_GUARD_MS = 5000;
+
+// Hide our ad speed-up from other listeners. Speed-control extensions save the
+// rate on every `ratechange` and re-apply it to the next video, so without this
+// they remember 10x and the real video plays at 10x too. Window capture runs
+// before any document or element listener, and this script runs at
+// document_start, so we get the event first.
+function hideAdRateChange(event) {
+  if (adHandled && event.target?.playbackRate === AD_PLAYBACK_RATE) {
+    event.stopImmediatePropagation();
+  }
+}
+window.addEventListener?.('ratechange', hideAdRateChange, true);
+
+// Undo our ad mute and speed-up, restoring the user's pre-ad state. The speed
+// is only reset if it is still ours, so a rate YouTube re-applies is kept.
+function restoreAdPlayback() {
+  if (!adHandled) return;
+  const video = qs('video');
+  if (video) {
+    video.muted = mutedBeforeAd;
+    if (video.playbackRate === AD_PLAYBACK_RATE) video.playbackRate = rateBeforeAd;
+  }
+  adHandled = false;
+  adRateGuardUntil = Date.now() + AD_RATE_GUARD_MS;
+}
+
+// Something (another extension, or YouTube carrying the rate over to the new
+// video) can put 10x back just after the ad. Shortly after an ad, treat 10x as
+// ours and undo it.
+function undoLingeringAdRate(video) {
+  if (video && Date.now() < adRateGuardUntil && video.playbackRate === AD_PLAYBACK_RATE) {
+    video.playbackRate = rateBeforeAd;
+  }
+}
+
+// Mute ads and play them at 10x. YouTube ignores scripted clicks on Skip
+// (untrusted events), so the click below is best-effort. Never seeks: with
+// server-stitched ads the video's timeline includes the content itself.
+function skipAds() {
+
+  // Close overlay ads.
+  qsa('.ytp-ad-overlay-close-button').forEach(e => {
+    if (e.offsetParent) e.click();
+  });
+
+  const video = qs('video');
+  adActive = !!video && adShowing();
+  if (!adActive) {
+    restoreAdPlayback();
+    undoLingeringAdRate(video);
+    return;
+  }
+
+  if (!adHandled) {
+    mutedBeforeAd = video.muted;
+    rateBeforeAd = video.playbackRate === AD_PLAYBACK_RATE ? 1 : video.playbackRate;
+    adHandled = true;
+  }
+  video.muted = true;
+  video.playbackRate = AD_PLAYBACK_RATE;
+
+  // Click on "Skip ad" button
+  qsa('.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, .ytp-skip-ad button')
+    .forEach(e => {
+      if (e.offsetParent) e.click();
+    });
+}
+
+
+function requestRunDynamicSettings() {
+  if (frameRequested || isRunning) return;
+  if (document.hidden) return; // Pause polling when tab is hidden
+  frameRequested = true;
+  // Start fast (100ms), slow down after the page settles. Ad skipping wants low
+  // latency, so cap the backoff on video pages and poll hard while an ad is up.
+  const skipping = onVideo && cache['global_enable'] === true && cache['auto_skip_ads'] === true;
+  const delay = (skipping && adActive)
+    ? 50
+    : dynamicIters < 20 ? 100 : Math.min(skipping ? 250 : 500, 100 + dynamicIters * 10);
+  setTimeout(() => runDynamicSettings(), delay);
+}
+
+// Resume polling when tab becomes visible
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    requestRunDynamicSettings();
+  }
+});
+
+
+function checkRedirects() {
+  const on = cache['global_enable'] === true;
+  if (
+    on &&
+    onHomepage &&
+    !cache['redirect_off'] &&
+    (!lastRedirect || Date.now() - lastRedirect > redirectInterval)
+  ) {
+    if (cache['redirect_to_subs']) {
+      const button = qs('a#endpoint[href="/feed/subscriptions"]');
+      button?.click();
+      lastRedirect = Date.now();
+    }
+    if (cache['redirect_to_wl']) {
+      location.replace(REDIRECT_URLS['redirect_to_wl']);
+      lastRedirect = Date.now();
+    }
+    if (cache['redirect_to_library']) {
+      // The nav link moved from /feed/library to /feed/you.
+      const button = qs('a#endpoint[href="/feed/you"], a#endpoint[href="/feed/library"]');
+      button?.click();
+      lastRedirect = Date.now();
+    }
+  }
+}
+
+function handleNewPage() {
+  const on = cache['global_enable'] === true;
+  dynamicIters = 0;
+  url = location.href;
+  theaterClicked = false;
+  restoreAdPlayback();
+  adActive = false;
+  onResultsPage = resultsPageRegex.test(url);
+  onHomepage = homepageRegex.test(url);
+  onShorts = shortsRegex.test(url);
+  onVideo = videoPageRegex.test(url);
+  onChannel = channelRegex.test(url);
+  onSubs = subsRegex.test(url);
+  settingsInit = false;
+
+  // Mark whether or not we're on the search results page
+  HTML.setAttribute('on_results_page', onResultsPage);
+
+  // Mark whether or not we're on the homepage
+  HTML.setAttribute('on_homepage', onHomepage);
+
+  // Mark whether or not we're on a video page
+  HTML.setAttribute('on_video', onVideo);
+
+  // Reset the grayscale exemption on navigation; the dynamic loop re-derives
+  // it for the new page (prevents a stale color/gray state carrying over).
+  HTML.setAttribute('grayscale_exempt', false);
+
+  // Refresh HTML attributes
+  Object.entries(cache).forEach(([key, value]) => HTML.setAttribute(key, value));
+
+  checkRedirects();
+
+  // Redirect the shorts player
+  if (on && onShorts && cache['normalize_shorts']) {
+    const newUrl = url.replace('shorts', 'watch');
+    location.replace(newUrl);
+  }
+
+  // Autofocus the search bar
+  if (on && !onVideo && (cache['autofocus_search'] || cache['search_engine_mode'])) {
+    // YouTube's search field is now a textarea inside yt-searchbox.
+    const searchBar = qs('input#search, yt-searchbox .ytSearchboxComponentInput');
+    if (searchBar && !searchBar.value) {
+      searchBar?.focus();
+    }
+  }
+
+  requestRunDynamicSettings();
+}
+
+function updateSetting(id, value) {
+  HTML.setAttribute(id, value);
+  cache[id] = value;
+  browser.storage.local.set({ [id]: value });
+}

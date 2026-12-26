@@ -1,0 +1,148 @@
+
+#primary_options .section_container {
+  margin: 0px 4px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+
+  background-color: var(--body-background-color);
+  border-radius: 6px;
+
+  display: flex;
+  flex-direction: column;
+  gap: 0px;
+}
+
+#primary_options .section_label {
+  margin-bottom: 2px;
+  margin-left: 33px;
+  width: fit-content;
+
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: left;
+  color: var(--label-color);
+
+  border-bottom: 1px solid var(--box-shadow-color);
+}
+
+#primary_options .section_label a {
+  text-decoration: none;
+}
+
+#active_section .section_label {
+  display: none;
+}
+
+
+div.option {
+	cursor: default;
+  display: flex;
+  align-items: flex-start;
+  padding: 1px 4px;
+  border-radius: 4px;
+  transition: background-color 0.1s ease;
+}
+
+div.option:hover {
+  background-color: rgba(0, 0, 0, 0.03);
+}
+
+html[dark_mode='true'] div.option:hover {
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+/* Visual cues when the extension is enabled vs. disabled */
+.option_toggle circle {
+  -webkit-transition: cx 0.1s;
+  -moz-transition: cx 0.1s;
+  -o-transition: cx 0.1s;
+  transition: cx 0.1s;
+}
+.option_toggle[active] .option-toggle-circle { cx: 11px }
+.option_toggle[active] .option-toggle-outer-path { fill: var(--blue-color) }
+
+.option_toggle {
+	width: 25px;
+  flex-shrink: 0;
+}
+
+.option_label {
+	position: relative;
+	top: 2px;
+	margin-left: 8px;
+  font-size: 0.9rem;
+}
+
+.noselect {
+  user-select: none;
+}
+
+/* Pill lists — sub-options revealed under their toggle (see PILL_LISTS) */
+.pill_list {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  margin: 2px 12px 6px 56px;
+}
+html[grayscale_mode='true'] #grayscale_exempt_container,
+html[remove_keyword_videos='true'] #blocked_keywords_container {
+  display: flex;
+}
+/* Keep the sub-row hidden when search/section filters hide its parent row */
+div#grayscale_mode.removed + #grayscale_exempt_container,
+div#remove_keyword_videos.removed + #blocked_keywords_container {
+  display: none !important;
+}
+
+.pill_list_label {
+  font-size: 0.8rem;
+  color: var(--label-color);
+  opacity: 0.75;
+}
+
+.pill_box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: var(--border-radius);
+  box-shadow: 0px 0px 1px 0.5px var(--box-shadow-color);
+}
+
+.pill_box .pill {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 10px;
+  border-radius: 999px;
+  background-color: var(--box-shadow-color);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.pill_box .pill button {
+  border: none;
+  background: none;
+  padding: 0 4px;
+  font-size: 0.9rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.6;
+}
+.pill_box .pill button:hover {
+  opacity: 1;
+}
+
+.pill_input {
+  flex: 1;
+  min-width: 90px;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  font-size: 0.8rem;
+  color: var(--body-color);
+}
+.pill_input:focus {
+  box-shadow: none;
+}
